@@ -25,7 +25,8 @@ customer portal and publishes it to MQTT for seamless integration with Home Assi
     - Evaluation factor
     - Billing period (`period_start` / `period_end`)
 - **Billing-Year Timeline**: Monthly consumption from the start of the current billing year (heat cost allocators reset
-  every January 1st)
+  every January 1st). The switch to the new year happens on February 1st, because Minol only provides December's values
+  in January
 - **Reset Protection**: Guards `total_increasing` sensors against false counter resets and retroactive downward
   corrections
 - **DIN Average Comparison**: Compare your consumption against German DIN standards
@@ -119,7 +120,8 @@ consumption_types:
 Once configured and started, the add-on will:
 
 1. Authenticate with the Minol portal using your credentials
-2. Fetch consumption data for the selected `consumption_types` from the start of the current billing year (January 1st)
+2. Fetch consumption data for the selected `consumption_types` from the start of the billing year (January 1st; in
+   January still the previous year)
 3. Create Home Assistant sensors automatically via MQTT discovery
 4. Update sensors according to the configured interval
 
@@ -289,6 +291,8 @@ mosquitto_sub -h localhost -u mqtt_user -P mqtt_password -t "homeassistant/senso
 - Consumption data is cached for 1 hour to reduce API load
 - Data is fetched from the start of the current billing year (January 1st), matching the physical devices which reset
   annually
+- Minol only provides a month's consumption after that month has ended. Throughout January the previous billing year is
+  therefore still fetched, so that December is included; the sensors reset to the new year on February 1st
 - The monthly timeline is built by querying each month individually, so per-month and per-room values reflect the true
   monthly consumption
 - Per-room timeline data is derived per month (the Minol API only returns an aggregate chart timeline directly)
