@@ -3,6 +3,7 @@ import logging
 import os
 import sys
 import time
+from datetime import date
 from typing import Any
 
 import paho.mqtt.client as mqtt
@@ -252,6 +253,47 @@ def apply_reset_protection(uid, val, billing_year, factor=None):
     return published_val, correction_detected
 
 
+def build_monthly_history(entries, keys):
+    """Reduce monthly entries to the given keys for publishing as an attribute."""
+    return [{key: entry.get(key, 0 if key == "consumption" else None) for key in keys} for entry in entries]
+
+
+# Consumption data of the previous billing year, kept in memory across syncs.
+previous_year_cache: dict[str, Any] = {"year": None, "fetched_on": None, "data": {}}
+
+
+def get_previous_year_data(connector, year):
+    """
+    Return the consumption data of the (completed) previous billing year.
+
+    It rarely changes, so it is fetched at most once per day to avoid querying
+    twelve additional months on every sync. A fetch with errors is not cached:
+    categories that failed keep their last known data and are retried next sync.
+    """
+    today = date.today()
+    if previous_year_cache["year"] == year and previous_year_cache["fetched_on"] == today:
+        return previous_year_cache["data"]
+
+    logger.info(f"Fetching previous billing year {year}...")
+    fetched = connector.get_all_consumption_data(f"{year}01", f"{year}12")
+    known = previous_year_cache["data"] if previous_year_cache["year"] == year else {}
+
+    result = {}
+    complete = True
+    for category in ("heating", "hot_water", "cold_water"):
+        category_data = fetched.get(category)
+        if category_data is None:
+            continue  # consumption type not enabled
+        if "error" in category_data:
+            complete = False
+            category_data = known.get(category)
+        if category_data:
+            result[category] = category_data
+
+    previous_year_cache.update(year=year, fetched_on=today if complete else None, data=result)
+    return result
+
+
 def run_sync():
     """
     Main sync cycle: authenticate, fetch data, and publish to MQTT.
@@ -301,6 +343,12 @@ def run_sync():
     # Billing year of the fetched data. In January this is still the previous year,
     # so it must not be derived from today's date.
     billing_year = int(data["period"]["start"][:4])
+
+    # Previous billing year, published as attributes to verify the annual statement.
+    previous_data = get_previous_year_data(connector, billing_year - 1)
+    previous_heating = previous_data.get("heating", {})
+    previous_hot_water = previous_data.get("hot_water", {})
+    previous_cold_water = previous_data.get("cold_water", {})
 
     user_info = connector.user_info
     if user_info:
@@ -374,19 +422,6 @@ def run_sync():
         timeline = data["heating"].get("timeline", [])
         din_comparison = calculate_din_comparison(timeline)
 
-        # Build timeline attributes
-        timeline_attrs: dict[str, Any] = {
-            "monthly_history": [
-                {
-                    "period": entry.get("period"),
-                    "consumption": entry.get("consumption", 0),
-                    "consumption_evaluated": entry.get("consumption_evaluated"),
-                }
-                for entry in timeline
-            ],
-            "din_comparison_percent": din_comparison,
-        }
-
         heating_total_uid = "heizkostenverteiler_total"
         publish_discovery_config(
             "heating",
@@ -403,12 +438,21 @@ def run_sync():
         published_heating_total, heating_total_corrected = apply_reset_protection(
             heating_total_uid, val_evaluated, billing_year
         )
-        timeline_attrs["period_start"] = f"{billing_year}-01-01"
-        timeline_attrs["period_end"] = f"{billing_year}-12-31"
-        timeline_attrs["correction_detected"] = heating_total_corrected
-        timeline_attrs["total_consumption"] = val
-        timeline_attrs["total_consumption_evaluated"] = val_evaluated
-        timeline_attrs["last_update"] = data.get("timestamp", "")
+        # Attributes in display order: single values first, long monthly lists last.
+        history_keys = ("period", "consumption", "consumption_evaluated")
+        timeline_attrs: dict[str, Any] = {
+            "period_start": f"{billing_year}-01-01",
+            "period_end": f"{billing_year}-12-31",
+            "total_consumption": val,
+            "total_consumption_evaluated": val_evaluated,
+            "total_consumption_previous_year": previous_heating.get("total_consumption"),
+            "total_consumption_evaluated_previous_year": previous_heating.get("total_consumption_evaluated"),
+            "din_comparison_percent": din_comparison,
+            "correction_detected": heating_total_corrected,
+            "last_update": data.get("timestamp", ""),
+            "monthly_history": build_monthly_history(timeline, history_keys),
+            "monthly_history_previous_year": build_monthly_history(previous_heating.get("timeline", []), history_keys),
+        }
         publish_state(heating_total_uid, published_heating_total)
         publish_attributes(heating_total_uid, timeline_attrs)
 
@@ -418,11 +462,13 @@ def run_sync():
         din_comparison = calculate_din_comparison(timeline)
 
         timeline_attrs = {
-            "monthly_history": [
-                {"period": entry.get("period"), "consumption": entry.get("consumption", 0)} for entry in timeline
-            ],
+            "total_consumption_previous_year": previous_hot_water.get("total_consumption"),
             "din_comparison_percent": din_comparison,
             "last_update": data.get("timestamp", ""),
+            "monthly_history": build_monthly_history(timeline, ("period", "consumption")),
+            "monthly_history_previous_year": build_monthly_history(
+                previous_hot_water.get("timeline", []), ("period", "consumption")
+            ),
         }
 
         publish_discovery_config(
@@ -444,11 +490,13 @@ def run_sync():
         din_comparison = calculate_din_comparison(timeline)
 
         timeline_attrs = {
-            "monthly_history": [
-                {"period": entry.get("period"), "consumption": entry.get("consumption", 0)} for entry in timeline
-            ],
+            "total_consumption_previous_year": previous_cold_water.get("total_consumption"),
             "din_comparison_percent": din_comparison,
             "last_update": data.get("timestamp", ""),
+            "monthly_history": build_monthly_history(timeline, ("period", "consumption")),
+            "monthly_history_previous_year": build_monthly_history(
+                previous_cold_water.get("timeline", []), ("period", "consumption")
+            ),
         }
 
         publish_discovery_config(
@@ -469,7 +517,16 @@ def run_sync():
         if category_key not in data or "by_room" not in data[category_key]:
             return
 
+        history_keys = ("period", "consumption", "evaluation_factor", "consumption_evaluated")
+
+        def room_id(entry):
+            return entry.get("device_number") or entry.get("room_key") or entry.get("room_name_orig")
+
+        previous_rooms = {room_id(r): r for r in previous_data.get(category_key, {}).get("by_room", [])}
+
         for room in data[category_key]["by_room"]:
+            # Empty if the device did not exist in the previous year (e.g. replaced).
+            previous_room = previous_rooms.get(room_id(room), {})
             r_name = room.get("room_name_orig", "Unknown")
             device_num = room.get("device_number", "")
 
@@ -514,35 +571,30 @@ def run_sync():
             initial = room.get("initial_reading", 0)
             factor = room.get("evaluation_score", 0)
 
-            extended_attrs = {
-                "room_name_orig": r_name,
-                "device_number": device_num,
-                "current_reading": reading,
-                "initial_reading": initial,
-                "total_consumption": val,
-                "evaluation_factor": factor,
-                "total_consumption_evaluated": val_evaluated,
-                "last_update": data.get("timestamp", ""),
-                "monthly_history": [
-                    {
-                        "period": entry.get("period"),
-                        "consumption": entry.get("consumption", 0),
-                        "evaluation_factor": entry.get("evaluation_factor"),
-                        "consumption_evaluated": entry.get("consumption_evaluated"),
-                    }
-                    for entry in room.get("monthly", [])
-                ],
-            }
+            # Attributes in display order: single values first, long monthly lists last.
+            extended_attrs = {"room_name_orig": r_name, "device_number": device_num}
+            if category_key == "heating":
+                extended_attrs["period_start"] = f"{billing_year}-01-01"
+                extended_attrs["period_end"] = f"{billing_year}-12-31"
+            extended_attrs.update(
+                {
+                    "current_reading": reading,
+                    "initial_reading": initial,
+                    "evaluation_factor": factor,
+                    "total_consumption": val,
+                    "total_consumption_evaluated": val_evaluated,
+                    "total_consumption_previous_year": previous_room.get("consumption"),
+                    "total_consumption_evaluated_previous_year": previous_room.get("consumption_evaluated"),
+                }
+            )
 
             published_val = val
 
-            # For heating (heat cost allocators): add billing-period attributes and
-            # protect the total_increasing state against false resets / corrections.
+            # For heating (heat cost allocators): protect the total_increasing state
+            # against false resets / corrections.
             if category_key == "heating":
                 period_consumption = int(round(_to_number(reading) - _to_number(initial)))
 
-                extended_attrs["period_start"] = f"{billing_year}-01-01"
-                extended_attrs["period_end"] = f"{billing_year}-12-31"
                 extended_attrs["total_consumption"] = period_consumption
 
                 # The sensor state exposes the evaluated (factor-weighted)
@@ -555,6 +607,12 @@ def run_sync():
                 # The true (possibly corrected/lower) reading stays visible via
                 # consumption above, even when the state is held.
                 extended_attrs["correction_detected"] = correction_detected
+
+            extended_attrs["last_update"] = data.get("timestamp", "")
+            extended_attrs["monthly_history"] = build_monthly_history(room.get("monthly", []), history_keys)
+            extended_attrs["monthly_history_previous_year"] = build_monthly_history(
+                previous_room.get("monthly", []), history_keys
+            )
 
             publish_discovery_config(
                 category_key,
