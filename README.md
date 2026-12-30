@@ -33,6 +33,8 @@ customer portal and publishes it to MQTT for seamless integration with Home Assi
     - Shows percentage above/below average
     - Separate sensors for each consumption type
 - **Per-Room History**: Monthly consumption timeline per room (stored as attributes)
+- **Previous-Year History**: The complete previous billing year (monthly values and totals) stays available as
+  attributes, e.g. to verify the annual statement
 
 ## Prerequisites
 
@@ -137,11 +139,14 @@ The add-on creates sensors for each selected consumption type in Home Assistant:
     - **Attributes**: `monthly_history` (per-month breakdown since year start; each entry holds `period`,
       `consumption` and `consumption_evaluated`), `din_comparison_percent`,
       `last_update`, `period_start`, `period_end`, `correction_detected`, `total_consumption` (raw, unweighted sum),
-      `total_consumption_evaluated` (sum of the per-room factor-weighted/evaluated consumption)
+      `total_consumption_evaluated` (sum of the per-room factor-weighted/evaluated consumption),
+      `monthly_history_previous_year`, `total_consumption_previous_year`, `total_consumption_evaluated_previous_year`
 - `sensor.minol_hot_water_total` - Total hot water consumption (m³)
-    - **Attributes**: `monthly_history`, `din_comparison_percent`, `last_update`
+    - **Attributes**: `monthly_history`, `monthly_history_previous_year`, `total_consumption_previous_year`,
+      `din_comparison_percent`, `last_update`
 - `sensor.minol_cold_water_total` - Total cold water consumption (m³)
-    - **Attributes**: `monthly_history`, `din_comparison_percent`, `last_update`
+    - **Attributes**: `monthly_history`, `monthly_history_previous_year`, `total_consumption_previous_year`,
+      `din_comparison_percent`, `last_update`
 
 > Sensors are only created for the consumption types selected in `consumption_types`.
 
@@ -159,11 +164,15 @@ The add-on creates sensors for each selected consumption type in Home Assistant:
 - **Attributes** (per room):
     - `room_name_orig`: Room name as provided by Minol (may differ from your actual room usage)
     - `device_number`: Meter device number
+    - `period_start` / `period_end`: Billing period (heating only)
     - `current_reading`: Current meter reading
     - `initial_reading`: Starting meter reading
-    - `total_consumption`: Consumption in the current billing period (raw, unweighted)
     - `evaluation_factor`: Conversion/evaluation factor
+    - `total_consumption`: Consumption in the current billing period (raw, unweighted)
     - `total_consumption_evaluated`: Consumption multiplied by the evaluation factor
+    - `total_consumption_previous_year` / `total_consumption_evaluated_previous_year`: Raw and factor-weighted total of
+      the previous billing year
+    - `correction_detected`: Set when a retroactive downward correction was detected (heating only)
     - `last_update`: Timestamp (UTC, ISO 8601) of the last data fetch from the Minol portal
     - `monthly_history`: This room's per-month breakdown since year start. Each entry contains `period`,
       `consumption` (raw units), `evaluation_factor` (the factor applied for that month) and
@@ -178,8 +187,8 @@ The add-on creates sensors for each selected consumption type in Home Assistant:
           evaluation_factor: 1.015
           consumption_evaluated: 195.895
       ```
-    - `period_start` / `period_end`: Billing period (heating only)
-    - `correction_detected`: Set when a retroactive downward correction was detected (heating only)
+    - `monthly_history_previous_year`: The same breakdown for all months of the previous billing year. Empty if Minol
+       has no data for this device in that year (e.g. after a device replacement)
 
 #### DIN Comparison Sensors
 
@@ -293,6 +302,8 @@ mosquitto_sub -h localhost -u mqtt_user -P mqtt_password -t "homeassistant/senso
   annually
 - Minol only provides a month's consumption after that month has ended. Throughout January the previous billing year is
   therefore still fetched, so that December is included; the sensors reset to the new year on February 1st
+- The previous billing year is fetched at most once per day (and after a restart), since it rarely changes. "Previous"
+  is relative to `period_start`, so in January it is still the year before last
 - The monthly timeline is built by querying each month individually, so per-month and per-room values reflect the true
   monthly consumption
 - Per-room timeline data is derived per month (the Minol API only returns an aggregate chart timeline directly)
