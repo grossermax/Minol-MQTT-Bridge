@@ -3,7 +3,6 @@ import logging
 import os
 import sys
 import time
-from datetime import date
 from typing import Any
 
 import paho.mqtt.client as mqtt
@@ -299,6 +298,10 @@ def run_sync():
         publish_availability(False)
         return
 
+    # Billing year of the fetched data. In January this is still the previous year,
+    # so it must not be derived from today's date.
+    billing_year = int(data["period"]["start"][:4])
+
     user_info = connector.user_info
     if user_info:
         logger.info("Publishing customer data sensor...")
@@ -397,12 +400,11 @@ def run_sync():
             object_id=heating_total_uid,
             unique_id_override=heating_total_uid,
         )
-        heating_total_year = date.today().year
         published_heating_total, heating_total_corrected = apply_reset_protection(
-            heating_total_uid, val_evaluated, heating_total_year
+            heating_total_uid, val_evaluated, billing_year
         )
-        timeline_attrs["period_start"] = f"{heating_total_year}-01-01"
-        timeline_attrs["period_end"] = f"{heating_total_year}-12-31"
+        timeline_attrs["period_start"] = f"{billing_year}-01-01"
+        timeline_attrs["period_end"] = f"{billing_year}-12-31"
         timeline_attrs["correction_detected"] = heating_total_corrected
         timeline_attrs["total_consumption"] = val
         timeline_attrs["total_consumption_evaluated"] = val_evaluated
@@ -537,7 +539,6 @@ def run_sync():
             # For heating (heat cost allocators): add billing-period attributes and
             # protect the total_increasing state against false resets / corrections.
             if category_key == "heating":
-                billing_year = date.today().year
                 period_consumption = int(round(_to_number(reading) - _to_number(initial)))
 
                 extended_attrs["period_start"] = f"{billing_year}-01-01"

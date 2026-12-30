@@ -749,14 +749,29 @@ class MinolConnector:
             self._authenticated = False
             return False
 
+    @staticmethod
+    def _billing_period(now):
+        """
+        Return the (start, end) YYYYMM periods to query for the given date.
+
+        Normally this is January of the current year up to the current month.
+        Minol only provides a month's consumption after that month has ended, so
+        December becomes available in January. The previous year is therefore
+        queried throughout January; otherwise December would never be published.
+        """
+        if now.month == 1:
+            return f"{now.year - 1:04d}01", f"{now.year - 1:04d}12"
+        return f"{now.year:04d}01", f"{now.year:04d}{now.month:02d}"
+
     def get_consumption_data(self, months_back: int = 12, force_update: bool = False) -> Optional[Dict]:
         """
         Fetch all consumption data (heating, hot water, cold water) with caching.
 
         Args:
             months_back: Deprecated/ignored. Data is always fetched from the
-                start of the current billing year (January 1st) so the reading
-                matches the physical device, which resets annually.
+                start of the billing year (January 1st) so the reading matches
+                the physical device, which resets annually. During January this
+                is still the previous year (see _billing_period).
             force_update: Force data refresh even if cached data exists
 
         Returns:
@@ -773,16 +788,12 @@ class MinolConnector:
                 return None
 
         try:
-            end_date = datetime.now()
-            # Query from the start of the current billing year (January 1st).
+            # Query from the start of the billing year (January 1st).
             # Minol heat cost allocators reset to 0 on January 1st, so aligning
             # the query window to the billing year makes the per-room reading
             # match the physical device and increase monotonically (which is
             # required for Home Assistant's total_increasing / Utility Meter).
-            start_date = end_date.replace(month=1, day=1)
-
-            timeline_start = start_date.strftime("%Y%m")
-            timeline_end = end_date.strftime("%Y%m")
+            timeline_start, timeline_end = self._billing_period(datetime.now())
 
             logger.info(f"Fetching consumption data from {timeline_start} to {timeline_end}")
 
