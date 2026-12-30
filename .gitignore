@@ -9,3 +9,8 @@ dist
 /protocols/
 local/*
 .vscode
+.DS_Store
+minol_state.json
+current_page.html
+*_response.html
+
